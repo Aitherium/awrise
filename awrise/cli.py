@@ -1855,6 +1855,18 @@ def _send_relay(channel: str, name: str, outcome: Outcome, kind: str = "finding"
 CARD_FALLBACK_CHANNEL = "#agents"
 
 
+#: Fact prefix naming the awrise that raised a card. The decision queue is shared
+#: across hosts (Windows and the awnix guest on the SAME machine share a hostname),
+#: so the platform is part of the id. card_autodispatch reads it to skip a streak
+#: card whose job lives in another host's awrise (#19748).
+HOST_FACT_PREFIX = "awrise-host="
+
+
+def host_id() -> str:
+    """``<hostname>:<sys.platform>`` -- the awrise store this process owns."""
+    return f"{socket.gethostname()}:{sys.platform}"
+
+
 def _raise_card(name: str, fails: int, outcome: Outcome) -> Tuple[Optional[str], str]:
     """(card id, problem). ONE card per streak: the id is stored, and the
     stored id is what stops the next pass raising a second one."""
@@ -1866,6 +1878,8 @@ def _raise_card(name: str, fails: int, outcome: Outcome) -> Tuple[Optional[str],
         f"awrise: {name} has failed {fails} times in a row",
         "--summary",
         _relay_line(name, outcome),
+        "--fact",
+        f"{HOST_FACT_PREFIX}{host_id()}",
         "--kind",
         "decision",
         "--agent",
