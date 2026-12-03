@@ -26,6 +26,10 @@ CARDS = (
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("AWRISE_HOME", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("AITHER_HARNESS_TOKEN", raising=False)
+    monkeypatch.setenv("AITHER_HARNESS_URL", "http://127.0.0.1:1")
     monkeypatch.setenv("AITHER_DECISIONS_POPUP", "0")
     monkeypatch.setenv("AITHER_NO_GUI_PROMPT", "1")
     return tmp_path

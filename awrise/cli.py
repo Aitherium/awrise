@@ -3483,7 +3483,7 @@ def _harness_post(url: str, token: str, body: dict) -> Tuple[Optional[dict], str
 
 #: Ordered coding-harness fallback when the requested harness is not installed
 #: on the target daemon (e.g. awnix Linux has ``aither``/``awdk`` instead of ``claude``).
-_HARNESS_FALLBACK_ORDER = ("claude", "aither", "awdk", "codex", "gemini", "opencode")
+_HARNESS_FALLBACK_ORDER = ("claude", "awdk", "aither", "codex", "gemini", "opencode")
 
 
 def _harness_get(url: str, token: str, timeout: float = 5.0) -> Optional[dict]:
