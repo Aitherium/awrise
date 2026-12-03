@@ -922,6 +922,50 @@ def held_until(job: dict, now) -> Optional[str]:
     return raw if until is not None and until > now else None
 
 
+def _active_why_card_id(job: Optional[dict]) -> Optional[str]:
+    """Extract a live card id from ``job['why_card']`` (``<why_key>:<card_id>``), or None."""
+    if not isinstance(job, dict):
+        return None
+    stamp = str(job.get("why_card") or "")
+    if not stamp or ":unavailable:" in stamp or ":" not in stamp:
+        return None
+    cid = stamp.split(":", 1)[1].strip()
+    return cid or None
+
+
+def _cancel_card(card_id: str, note: str) -> bool:
+    """Best-effort cancel an open decision card on recovery. Never raises."""
+    if not card_id or str(card_id).startswith(("unavailable:", "kept:")):
+        return False
+    if executors.which("awask") is not None:
+        code, _out, problem = _sink_run(
+            ["awask", "cancel", str(card_id), "--note", note[:300], "--quiet"]
+        )
+        return not problem and code == 0
+    if executors.which("adk") is not None:
+        code, _out, problem = _sink_run(
+            ["adk", "decide", "cancel", str(card_id), "--note", note[:300]]
+        )
+        return not problem and code == 0
+    return False
+
+
+def _has_active_auto_investigation(job: Optional[dict], key: str = "") -> bool:
+    """True when a real auto-fix agent session was dispatched for ``key`` (or the job's
+    current ``last_why``) and is still within ``AUTO_INVESTIGATE_ACTIVE_WINDOW_S``."""
+    if not isinstance(job, dict):
+        return False
+    why_key_val = key or why.why_key(job.get("last_why"))
+    if not why_key_val:
+        return False
+    existing = str(job.get("why_investigated") or "")
+    if not existing.startswith(why_key_val + ":") or ":unavailable:" in existing:
+        return False
+    return not _sentinel_expired(
+        job.get("why_investigated_at"), why.AUTO_INVESTIGATE_ACTIVE_WINDOW_S
+    )
+
+
 def _raise_why_card(name: str, job: dict, tail: str) -> Tuple[Optional[str], str]:
     """(card id, problem) for ONE ``wake-failed`` card naming the why.
 
@@ -942,7 +986,16 @@ def _raise_why_card(name: str, job: dict, tail: str) -> Tuple[Optional[str], str
         "run": str(job.get("run") or ""),
         "output_tail": tail or "(no output captured)",
     }
-    argv = ["awask", "ask", "--card-recipe", "wake-failed", "--json", "--quiet"]
+    argv = [
+        "awask",
+        "ask",
+        "--card-recipe",
+        "wake-failed",
+        "--fact",
+        f"{HOST_FACT_PREFIX}{host_id()}",
+        "--json",
+        "--quiet",
+    ]
     for key, value in variables.items():
         argv += ["--var", f"{key}={value}"]
     _code, out, problem = _sink_run(argv)
@@ -989,6 +1042,10 @@ def maybe_raise_why_card(
         return jobs
     key = why.why_key(job.get("last_why"))
     if not key:
+        return jobs
+    # An auto-dispatched fix agent gets its active window to fix and open a PR
+    # before bothering the owner with a failure decision card.
+    if _has_active_auto_investigation(job, key):
         return jobs
     existing = str(job.get("why_card") or "")
     if existing.startswith(key + ":"):
@@ -1037,7 +1094,7 @@ def _auto_investigate_threshold(job: dict) -> int:
         try:
             return max(0, int(raw_env))
         except ValueError:
-            pass
+            return why.AUTO_INVESTIGATE_AFTER
     return why.AUTO_INVESTIGATE_AFTER
 
 
@@ -1952,12 +2009,19 @@ def _notify(
     if fails == 0:
         # The streak ended, so the card that named it is spent. Clearing it
         # here is what lets a job that recovers and later fails again raise a
-        # SECOND card instead of being silent forever.
-        if not report.get("card_id") and not report.get("card_unavailable_at"):
+        # SECOND card instead of being silent forever. Best-effort cancel an
+        # unanswered open card so recovered wakes stop nagging the owner.
+        old_card = report.get("card_id")
+        if not old_card and not report.get("card_unavailable_at"):
             return jobs
+        if old_card and not str(old_card).startswith(("unavailable:", "kept:")):
+            _cancel_card(str(old_card), f"awrise: job '{name}' recovered (success)")
         report["card_id"] = None
         report["card_unavailable_at"] = None
     elif not card_after or fails < int(card_after):
+        return jobs
+    elif _has_active_auto_investigation(job):
+        # Fix agent is already working on this exact failure: let it fix/PR first.
         return jobs
     elif report.get("card_id") and not (
         str(report.get("card_id")).startswith("unavailable:")
@@ -2135,10 +2199,13 @@ def _record(
     job = jobs.get(name)
     if job is None:
         return jobs
+    recovered_why_card = _active_why_card_id(job) if outcome.state == "success" else None
     _stamp(job, wake_id, started_at, outcome, finished_at, executed=executed or measured)
     update_why_state(job, outcome.state, why_line, cause, finished_at)
     jobs = store.reload_merge(jobs, [name], base)
     store.save(jobs, base)
+    if recovered_why_card:
+        _cancel_card(recovered_why_card, f"awrise: job '{name}' recovered (success)")
     # A fact per finished wake, gated on the FRESH (post-reload_merge) report
     # block, same as `_notify` below reads its own copy fresh: the row and
     # the store are already on disk by the time this runs, so a broken or
@@ -2163,10 +2230,13 @@ def _record(
     # Sinks last, and never in the way: the row and the store are already on
     # disk, so a relay server that is down or an awask that is not installed
     # costs a `report_error` row and nothing else.
+    # Auto-investigate BEFORE raising human cards: dispatch a fix agent first so
+    # it can fix and open a PR instead of nagging the owner prematurely.
+    if why_line:
+        jobs = maybe_auto_investigate(base, jobs, name, wake_id, pass_id, invoker, why_tail)
     jobs = _notify(base, jobs, name, wake_id, pass_id, invoker, outcome)
     if why_line:
         jobs = maybe_raise_why_card(base, jobs, name, wake_id, pass_id, invoker, why_tail)
-        jobs = maybe_auto_investigate(base, jobs, name, wake_id, pass_id, invoker, why_tail)
     return jobs
 
 
@@ -3374,8 +3444,12 @@ def investigation_brief(name: str, job: Optional[dict], row: Optional[dict]) -> 
         tail or "(no output captured -- run the command yourself to see it)",
         "```",
         "",
-        f"Verify with `awrise run --name {name}` (it must end success), then report in 3 "
-        "lines: cause, fix (files), verification.",
+        f"Verify with `awrise run --name {name}` (it must end success). "
+        "For code/config fixes, work in a worktree (`awgit wt new ...`) and open a PR "
+        "to develop. Do NOT bother the owner during investigation — only raise a Decision "
+        "Card (`adk decide ask`) when there is a verified PR ready for the owner to merge "
+        "(with PR URL, root cause, and verification proof) or a genuine B1/B2/B3 blocker. "
+        "Report in 3 lines: cause, fix (files/PR), verification.",
     ]
     return "\n".join(lines)
 
@@ -3407,6 +3481,47 @@ def _harness_post(url: str, token: str, body: dict) -> Tuple[Optional[dict], str
     return (answer if isinstance(answer, dict) else {}), ""
 
 
+#: Ordered coding-harness fallback when the requested harness is not installed
+#: on the target daemon (e.g. awnix Linux has ``aither``/``awdk`` instead of ``claude``).
+_HARNESS_FALLBACK_ORDER = ("claude", "aither", "awdk", "codex", "gemini", "opencode")
+
+
+def _harness_get(url: str, token: str, timeout: float = 5.0) -> Optional[dict]:
+    import urllib.error  # noqa: PLC0415
+    import urllib.request  # noqa: PLC0415
+
+    request = urllib.request.Request(
+        url, headers={"Authorization": f"Bearer {token}"}, method="GET"
+    )
+    opener = urllib.request.build_opener(executors._NoRedirects)
+    try:
+        with opener.open(request, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8") or "{}")
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _pick_installed_harness(base: str, token: str, requested: str) -> str:
+    """Return ``requested`` if installed (or if /harnesses is unreachable); otherwise
+    the first installed coding harness on the daemon."""
+    info = _harness_get(f"{base}/harnesses", token)
+    harnesses = (info or {}).get("harnesses")
+    if not isinstance(harnesses, list) or not harnesses:
+        return requested
+    installed = {
+        str(h.get("id") or "")
+        for h in harnesses
+        if isinstance(h, dict) and h.get("installed")
+    }
+    if not installed or requested in installed:
+        return requested
+    for cand in _HARNESS_FALLBACK_ORDER:
+        if cand in installed:
+            return cand
+    return requested
+
+
 def dispatch_fix_agent(
     name: str, brief: str, *, harness: str, cwd: str
 ) -> Tuple[Optional[str], str]:
@@ -3417,19 +3532,25 @@ def dispatch_fix_agent(
     if not token:
         return None, f"no harness token (${HARNESS_TOKEN_ENV} or ~/.aither/harness_token)"
     base = harness_daemon_url()
+    chosen = _pick_installed_harness(base, token, harness)
     created, problem = _harness_post(
         f"{base}/sessions",
         token,
-        {"harness": harness, "cwd": cwd, "title": f"fix wake: {name}", "owner": "awrise"},
+        {"harness": chosen, "cwd": cwd, "title": f"fix wake: {name}", "owner": "awrise"},
     )
     if problem:
         return None, f"session refused: {problem}"
     session = str((created or {}).get("id") or "")
     if not session:
         return None, "daemon created no session id"
-    _answer, problem = _harness_post(
-        f"{base}/sessions/{session}/submit", token, {"text": brief, "submit": True}
-    )
+    problem = ""
+    for attempt in range(5):
+        _answer, problem = _harness_post(
+            f"{base}/sessions/{session}/submit", token, {"text": brief, "submit": True}
+        )
+        if problem != "HTTP 409" or attempt == 4:
+            break
+        time.sleep(1.0)
     if problem:
         return session, f"turn refused: {problem}"
     return session, ""

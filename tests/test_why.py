@@ -423,3 +423,39 @@ def test_unavailable_card_sentinel_expires_after_backoff(home, monkeypatch):
     _run_due(_failing(stdout=CARDS))
     assert len([c for c in calls if "--card-recipe" in c]) == 1
     assert store.load(home)["cards"]["why_card"].endswith(":dc-1")
+
+
+def test_auto_investigate_runs_before_card_and_suppresses_card_while_agent_active(
+    home, monkeypatch
+):
+    """Owner 2026-12-02: send a fix agent automatically before bothering the owner
+    with a failure card; only escalate if the fix agent's active window expires
+    without fixing the wake."""
+    calls = _card_spy(monkeypatch)
+    posts = _harness_spy(monkeypatch)
+    _add("broken", every="5m")
+    # At streak 3 (AUTO_INVESTIGATE_AFTER), fix agent dispatches; still no card at streak 5.
+    for _ in range(why.CARD_AFTER):
+        _make_due(home, "broken")
+        _run_due(_failing(stderr=CARDS))
+    sessions = [u for u, _ in posts if u.endswith("/sessions")]
+    assert len(sessions) == 1
+    assert [c for c in calls if "--card-recipe" in c] == []
+    brief = posts[1][1]["text"]
+    assert "PR ready for the owner to merge" in brief
+    # Once the active investigation window expires and the wake STILL fails, escalate ONE card.
+    jobs = store.load(home)
+    jobs["broken"]["why_investigated_at"] = clock.iso(
+        clock.now_utc() - timedelta(seconds=why.AUTO_INVESTIGATE_ACTIVE_WINDOW_S + 60)
+    )
+    store.save(jobs, home)
+    _make_due(home, "broken")
+    _run_due(_failing(stderr=CARDS))
+    raised = [c for c in calls if "--card-recipe" in c]
+    assert len(raised) == 1
+    assert any(cli.HOST_FACT_PREFIX in str(arg) for arg in raised[0])
+    # Recovery best-effort cancels the open why_card.
+    _make_due(home, "broken")
+    assert _run_due(lambda job, wake: Outcome("success", "exit_0", exit_code=0)) == 0
+    cancels = [c for c in calls if len(c) >= 3 and c[1] == "cancel"]
+    assert len(cancels) == 1 and cancels[0][2] == "dc-1"

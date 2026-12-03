@@ -750,6 +750,22 @@ def validate_report(name: str, raw: object) -> Optional[dict]:
     return full
 
 
+#: Superseded prototype auto-fix fields replaced by ``auto_investigate_after`` /
+#: ``why_investigated*``. Stripped on load so stores written while that branch ran
+#: stay readable instead of crashing ``awrise run-due`` exit 2. Any other unknown
+#: key is still refused loudly.
+_LEGACY_RETIRED_KEYS = frozenset(
+    {
+        "auto_fix",
+        "auto_fix_attempts",
+        "fix_attempts",
+        "last_fix_at",
+        "last_fix_session",
+        "last_fix_verdict",
+    }
+)
+
+
 def validate_record(name: str, job: object) -> dict:
     """A complete, typed record, or StoreError naming the job and the field.
 
@@ -763,12 +779,13 @@ def validate_record(name: str, job: object) -> dict:
         raise StoreError(f"job {name!r}: {exc}") from exc
     if not isinstance(job, dict):
         raise StoreError(f"job {name!r}: record is not an object")
-    unknown = set(job) - set(SPEC_DEFAULTS) - set(STATE_DEFAULTS)
+    cleaned = {k: v for k, v in job.items() if k not in _LEGACY_RETIRED_KEYS}
+    unknown = set(cleaned) - set(SPEC_DEFAULTS) - set(STATE_DEFAULTS)
     if unknown:
         raise StoreError(f"job {name!r}: unknown key(s) {sorted(unknown)}")
     full = dict(SPEC_DEFAULTS)
     full.update(STATE_DEFAULTS)
-    full.update(job)
+    full.update(cleaned)
 
     def bad(field: str, why: str) -> StoreError:
         return StoreError(f"job {name!r}: {field} {why}: {full.get(field)!r}")

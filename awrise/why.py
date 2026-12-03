@@ -40,7 +40,8 @@ CARD_AFTER = 5
 #: actionable — never dependency-down, which is already on exponential hold).
 CARD_CAUSES = ("code-bug", "config", "unknown")
 #: Default consecutive identical bad wakes before awrise auto-dispatches a fix
-#: agent once per (job, why_key). 0 disables auto-investigation.
+#: agent once per (job, why_key). Runs BEFORE maybe_raise_why_card so a fix
+#: agent launches first and suppresses the failure card while active. 0 disables.
 AUTO_INVESTIGATE_AFTER = 5
 AUTO_INVESTIGATE_CAUSES = ("code-bug", "config", "unknown")
 #: Minimum cooldown before auto-investigating the same (job, why_key) again.
