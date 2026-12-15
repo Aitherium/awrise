@@ -12,6 +12,8 @@ pip install awrise
 
 ## In Claude Code
 
+- command: `awrise status` (awsh)
+- command: `awrise list` (awsh)
 - skill: `/awrise`
 
 ## Use it in 30 seconds
